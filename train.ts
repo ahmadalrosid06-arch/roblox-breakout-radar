@@ -1,220 +1,293 @@
-// Fitting tool for the Undervisited Radar entry (development only; the
-// grader runs main.ts, never this file).
+// train.ts — dev-only fitter for model.json. NOT used at runtime.
 //
-// Fits the gradient-boosted tree ensemble on the 12 public practice
-// snapshots from the kit's examples: every eligible game (visits < 25,000)
-// is one training row, labelled 1 when the practice reference outcomes say
-// it reached 100,000 visits within 30 days. Features come from main.ts, so
-// the model is fitted on exactly the features the entry uses at run time.
-// Writes the fitted ensemble to model.json and prints the dev scores.
+// Loads the kit's 12 public practice snapshots and their outcomes (every
+// game's total visits 30 days after the snapshot), labels each eligible
+// game (visits < 25,000) as breakout / no-breakout (final total >= 100,000),
+// extracts features with the exact code the runtime uses (it requires
+// main.ts), fits a gradient-boosted tree ensemble (150 trees, depth 3,
+// logistic loss), writes model.json next to main.ts, and prints diagnostics
+// including a per-case self-grade with the contest's scoring formula.
 //
-// Run: node train.ts [kit-examples-dir]
-
-"use strict";
+// Run:  node train.ts            (KIT_DIR env var can override the kit path)
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { gameFeatures, caseDrift, predictProbability } = require("./main.ts");
 
-const EXAMPLES = process.argv[2] ||
-  path.join(__dirname, "..", "u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4-kit", "examples");
+const kit = require("./main.ts");
 
-const TREES = Number(process.env.TREES || 150);
-const DEPTH = Number(process.env.DEPTH || 3);
-const LR = Number(process.env.LR || 0.1);
-const MIN_LEAF = Number(process.env.MIN_LEAF || 15);
-const LAMBDA = Number(process.env.LAMBDA || 1);
+const KIT_DIR =
+  process.env.KIT_DIR ||
+  path.join(
+    __dirname,
+    "..",
+    "u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4-kit",
+  );
+
+const CASES = [
+  "p01", "p02", "p03", "p04", "p05", "p06",
+  "p07", "p08", "p09", "p10", "p11", "p12",
+];
+
+interface Row {
+  x: number[];
+  y: number;
+}
 
 // ---------------------------------------------------------------------------
-// Data
+// Load practice data
 // ---------------------------------------------------------------------------
 
-function loadPractice() {
-  const cases = [];
-  for (let i = 1; i <= 12; i++) {
-    const id = "p" + String(i).padStart(2, "0");
-    const snap = JSON.parse(fs.readFileSync(path.join(EXAMPLES, "input", id + ".in"), "utf8"));
-    const ref = JSON.parse(fs.readFileSync(path.join(EXAMPLES, "reference", id + ".out"), "utf8"));
-    const rows = [];
-    for (const g of snap.games) {
-      if (g.visits >= 25000) continue;
-      rows.push({ id: g.id, x: gameFeatures(g), y: ref.outcomes[g.id] >= 100000 ? 1 : 0 });
-    }
-    cases.push({ id, snap, rows, breakouts: new Set(ref.breakouts) });
+const rows: Row[] = [];
+const perCase: {
+  id: string;
+  drift: number;
+  breakouts: number;
+  pSum: number;
+  games: any[];
+}[] = [];
+
+for (const id of CASES) {
+  const snap = JSON.parse(
+    fs.readFileSync(path.join(KIT_DIR, "examples", "input", id + ".in"), "utf8"),
+  );
+  const ref = JSON.parse(
+    fs.readFileSync(
+      path.join(KIT_DIR, "examples", "reference", id + ".out"),
+      "utf8",
+    ),
+  );
+  const { drift, items } = kit.extractAll(snap.games);
+  let breakouts = 0;
+  let pSum = 0;
+  for (const it of items) {
+    if (it.visits >= 25000) continue;
+    const y = ref.outcomes[it.id] >= 100000 ? 1 : 0;
+    breakouts += y;
+    rows.push({ x: it.x, y });
   }
-  return cases;
+  perCase.push({ id, drift, breakouts, pSum, games: snap.games });
+  console.log(
+    `${id}: drift=${drift.toFixed(4)} eligible=${items.filter((i: any) => i.visits < 25000).length} breakouts=${breakouts}`,
+  );
 }
 
+const pos = rows.filter((r) => r.y === 1).length;
+console.log(`training rows=${rows.length} positives=${pos}`);
+
 // ---------------------------------------------------------------------------
-// Gradient boosting on log loss, exact greedy splits, fully deterministic.
-// A tree is flat arrays in heap order (children of i are 2i+1 and 2i+2);
-// feat[i] < 0 marks a leaf holding val[i].
+// Gradient boosting with binned split search (deterministic: no randomness,
+// fixed iteration order, quantile bin edges computed once from the data).
 // ---------------------------------------------------------------------------
 
-function fitTree(X, grad, hess, idx, depth) {
-  const size = 1 << (depth + 1);
-  const feat = new Array(size).fill(-1);
-  const thr = new Array(size).fill(0);
-  const val = new Array(size).fill(0);
-  buildNode(X, grad, hess, idx, 0, 0, depth, feat, thr, val);
-  // Trim trailing unused slots: find the largest index touched.
-  let last = 0;
-  for (let i = 0; i < size; i++) if (feat[i] !== -1 || val[i] !== 0) last = i;
-  return { feat: feat.slice(0, last + 1), thr: thr.slice(0, last + 1), val: val.slice(0, last + 1) };
+const NFEAT = kit.FEATURE_COUNT;
+const NBINS = 32;
+const MAX_DEPTH = 3;
+const MIN_LEAF = 12;
+const LAMBDA = 1.0;
+const LR = 0.1;
+const NTREES = 150;
+
+// Quantile bin edges per feature.
+const edges: number[][] = [];
+for (let j = 0; j < NFEAT; j++) {
+  const vals = rows.map((r) => r.x[j]).sort((a, b) => a - b);
+  const e: number[] = [];
+  for (let b = 1; b < NBINS; b++) {
+    const v = vals[Math.floor((b / NBINS) * vals.length)];
+    if (e.length === 0 || v > e[e.length - 1]) e.push(v);
+  }
+  edges.push(e);
 }
 
-function buildNode(X, grad, hess, idx, node, depth, maxDepth, feat, thr, val) {
-  let G = 0, H = 0;
-  for (const i of idx) { G += grad[i]; H += hess[i]; }
-  const leafVal = -G / (H + LAMBDA);
-  if (depth >= maxDepth || idx.length < 2 * MIN_LEAF) { val[node] = leafVal; return; }
+function binOf(j: number, v: number): number {
+  const e = edges[j];
+  let b = 0;
+  while (b < e.length && v > e[b]) b++;
+  return b;
+}
 
-  const nFeat = X[0].length;
-  let best = null;
-  for (let f = 0; f < nFeat; f++) {
-    const sorted = idx.slice().sort((a, b) => X[a][f] - X[b][f]);
-    // Candidate split positions: distinct-value boundaries, capped at 128.
-    const bounds = [];
-    for (let i = 0; i + 1 < sorted.length; i++) {
-      if (X[sorted[i]][f] !== X[sorted[i + 1]][f]) bounds.push(i);
+// Precompute bin indices: bins[row][feature].
+const bins: number[][] = rows.map((r) => {
+  const arr = new Array(NFEAT);
+  for (let j = 0; j < NFEAT; j++) arr[j] = binOf(j, r.x[j]);
+  return arr;
+});
+
+const init = Math.log(pos / (rows.length - pos));
+const F = rows.map(() => init);
+
+interface Node {
+  f: number[];
+  t: number[];
+  l: number[];
+  r: number[];
+  v: number[];
+}
+
+function fitTree(grad: number[], hess: number[]): Node {
+  const tree: Node = { f: [], t: [], l: [], r: [], v: [] };
+
+  function build(idx: number[], depth: number): number {
+    const nodeId = tree.f.length;
+    tree.f.push(0);
+    tree.t.push(0);
+    tree.l.push(-1);
+    tree.r.push(-1);
+    tree.v.push(0);
+
+    let G = 0;
+    let H = 0;
+    for (const i of idx) {
+      G += grad[i];
+      H += hess[i];
     }
-    if (!bounds.length) continue;
-    let picks = bounds;
-    if (bounds.length > 128) {
-      picks = [];
-      for (let k = 0; k < 128; k++) picks.push(bounds[Math.floor((k * bounds.length) / 128)]);
-    }
-    let gl = 0, hl = 0;
-    let ptr = 0;
-    for (const b of picks) {
-      while (ptr <= b) { gl += grad[sorted[ptr]]; hl += hess[sorted[ptr]]; ptr++; }
-      const leftN = b + 1, rightN = sorted.length - leftN;
-      if (leftN < MIN_LEAF || rightN < MIN_LEAF) continue;
-      const gr = G - gl, hr = H - hl;
-      const gain = (gl * gl) / (hl + LAMBDA) + (gr * gr) / (hr + LAMBDA) - (G * G) / (H + LAMBDA);
-      if (!best || gain > best.gain) {
-        best = { gain, f, t: (X[sorted[b]][f] + X[sorted[b + 1]][f]) / 2, at: b, sorted };
+    const leafValue = -G / (H + LAMBDA);
+
+    if (depth < MAX_DEPTH && idx.length >= 2 * MIN_LEAF) {
+      let bestGain = 1e-9;
+      let bestFeat = -1;
+      let bestBin = -1;
+      const parentScore = (G * G) / (H + LAMBDA);
+      for (let j = 0; j < NFEAT; j++) {
+        const e = edges[j];
+        if (e.length === 0) continue;
+        const gBin = new Array(e.length + 1).fill(0);
+        const hBin = new Array(e.length + 1).fill(0);
+        const cBin = new Array(e.length + 1).fill(0);
+        for (const i of idx) {
+          const b = bins[i][j];
+          gBin[b] += grad[i];
+          hBin[b] += hess[i];
+          cBin[b] += 1;
+        }
+        let GL = 0;
+        let HL = 0;
+        let CL = 0;
+        for (let s = 0; s < e.length; s++) {
+          GL += gBin[s];
+          HL += hBin[s];
+          CL += cBin[s];
+          const CR = idx.length - CL;
+          if (CL < MIN_LEAF || CR < MIN_LEAF) continue;
+          const GR = G - GL;
+          const HR = H - HL;
+          const gain =
+            (GL * GL) / (HL + LAMBDA) + (GR * GR) / (HR + LAMBDA) - parentScore;
+          if (gain > bestGain) {
+            bestGain = gain;
+            bestFeat = j;
+            bestBin = s;
+          }
+        }
+      }
+      if (bestFeat >= 0) {
+        const leftIdx: number[] = [];
+        const rightIdx: number[] = [];
+        for (const i of idx) {
+          if (bins[i][bestFeat] <= bestBin) leftIdx.push(i);
+          else rightIdx.push(i);
+        }
+        tree.f[nodeId] = bestFeat;
+        tree.t[nodeId] = edges[bestFeat][bestBin];
+        const leftId = build(leftIdx, depth + 1);
+        const rightId = build(rightIdx, depth + 1);
+        tree.l[nodeId] = leftId;
+        tree.r[nodeId] = rightId;
+        return nodeId;
       }
     }
+    tree.v[nodeId] = leafValue;
+    return nodeId;
   }
-  if (!best || best.gain <= 1e-9) { val[node] = leafVal; return; }
-  feat[node] = best.f;
-  thr[node] = best.t;
-  const leftIdx = best.sorted.slice(0, best.at + 1);
-  const rightIdx = best.sorted.slice(best.at + 1);
-  buildNode(X, grad, hess, leftIdx, 2 * node + 1, depth + 1, maxDepth, feat, thr, val);
-  buildNode(X, grad, hess, rightIdx, 2 * node + 2, depth + 1, maxDepth, feat, thr, val);
+
+  build(rows.map((_, i) => i), 0);
+  return tree;
 }
 
-function treePredictRaw(tree, x) {
-  let i = 0;
-  for (;;) {
-    const f = tree.feat[i];
-    if (f < 0) return tree.val[i];
-    i = x[f] <= tree.thr[i] ? 2 * i + 1 : 2 * i + 2;
+function treePredictIdx(tree: Node, i: number): number {
+  let node = 0;
+  while (tree.l[node] !== -1) {
+    node =
+      rows[i].x[tree.f[node]] <= tree.t[node] ? tree.l[node] : tree.r[node];
   }
+  return tree.v[node];
 }
 
-function fitGBM(rows) {
-  const X = rows.map((r) => r.x);
-  const Y = rows.map((r) => r.y);
-  const base = Y.reduce((a, b) => a + b, 0) / Y.length;
-  const init = Math.log(base / (1 - base));
-  const F = new Array(rows.length).fill(init);
-  const trees = [];
-  const idx = rows.map((_, i) => i);
-  for (let t = 0; t < TREES; t++) {
-    const grad = new Array(rows.length), hess = new Array(rows.length);
+const trees: Node[] = [];
+for (let iter = 0; iter < NTREES; iter++) {
+  const grad = new Array(rows.length);
+  const hess = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const p = 1 / (1 + Math.exp(-F[i]));
+    grad[i] = p - rows[i].y;
+    hess[i] = Math.max(1e-4, p * (1 - p));
+  }
+  const tree = fitTree(grad, hess);
+  trees.push(tree);
+  for (let i = 0; i < rows.length; i++) F[i] += LR * treePredictIdx(tree, i);
+  if ((iter + 1) % 50 === 0) {
+    let loss = 0;
     for (let i = 0; i < rows.length; i++) {
       const p = 1 / (1 + Math.exp(-F[i]));
-      grad[i] = p - Y[i];
-      hess[i] = Math.max(p * (1 - p), 1e-6);
+      loss += -(rows[i].y * Math.log(p) + (1 - rows[i].y) * Math.log(1 - p));
     }
-    const tree = fitTree(X, grad, hess, idx, DEPTH);
-    for (let i = 0; i < rows.length; i++) F[i] += LR * treePredictRaw(tree, X[i]);
-    trees.push(tree);
+    console.log(`iter ${iter + 1}: train logloss=${(loss / rows.length).toFixed(4)}`);
   }
-  return { init, lr: LR, trees };
 }
 
 // ---------------------------------------------------------------------------
-// Scoring, exactly the formula in the kit's RULES.txt.
+// Save model.json (thresholds and leaf values rounded to 6 significant
+// digits to keep the file compact; predictions re-checked below).
 // ---------------------------------------------------------------------------
 
-function caseScore(picks, breakouts) {
-  if (breakouts.size === 0) return picks.length === 0 ? 1 : 0;
-  let numer = 0;
+const round6 = (x: number): number => Number(x.toPrecision(6));
+const model = {
+  init: round6(init),
+  lr: LR,
+  trees: trees.map((tr) => ({
+    f: tr.f,
+    t: tr.t.map(round6),
+    l: tr.l,
+    r: tr.r,
+    v: tr.v.map(round6),
+  })),
+};
+const modelPath = path.join(__dirname, "model.json");
+fs.writeFileSync(modelPath, JSON.stringify(model));
+console.log(
+  `wrote ${modelPath} (${fs.statSync(modelPath).size} bytes, ${trees.length} trees)`,
+);
+
+// ---------------------------------------------------------------------------
+// Self-grade on the practice cases with the contest's scoring formula.
+// ---------------------------------------------------------------------------
+
+function contestScore(picks: string[], truth: string[]): number {
+  if (truth.length === 0) return picks.length === 0 ? 1 : 0;
+  const tset = new Set(truth);
+  let num = 0;
   for (let i = 0; i < picks.length; i++) {
-    if (breakouts.has(picks[i])) numer += 1 / Math.log2(i + 2);
+    if (tset.has(picks[i])) num += 1 / Math.log2(i + 2);
   }
-  const denomLen = Math.max(picks.length, Math.min(breakouts.size, 10));
-  let denom = 0;
-  for (let i = 1; i <= denomLen; i++) denom += 1 / Math.log2(i + 1);
-  return numer / denom;
+  const denomLen = Math.max(picks.length, Math.min(truth.length, 10));
+  let den = 0;
+  for (let i = 0; i < denomLen; i++) den += 1 / Math.log2(i + 2);
+  return num / den;
 }
 
-function rankWith(scored, drift, scaleK, gate) {
-  if (drift <= gate) return [];
-  let expected = 0;
-  for (const s of scored) expected += s.p;
-  let count = Math.round(expected * Math.exp(scaleK * drift));
-  count = Math.max(0, Math.min(10, count));
-  return scored.slice(0, count).map((s) => s.id);
+let totalScore = 0;
+for (const c of perCase) {
+  const ref = JSON.parse(
+    fs.readFileSync(
+      path.join(KIT_DIR, "examples", "reference", c.id + ".out"),
+      "utf8",
+    ),
+  );
+  const picks = kit.rankGames(c.games, model);
+  const s = contestScore(picks, ref.breakouts);
+  totalScore += s;
+  console.log(
+    `${c.id}: breakouts=${ref.breakouts.length} picks=${picks.length} score=${s.toFixed(4)}`,
+  );
 }
-
-// ---------------------------------------------------------------------------
-// Fit, evaluate, write model.json.
-// ---------------------------------------------------------------------------
-
-function round6(v) { return Number(v.toPrecision(6)); }
-
-function main() {
-  const cases = loadPractice();
-  const allRows = [];
-  for (const c of cases) allRows.push(...c.rows);
-  const positives = allRows.filter((r) => r.y === 1).length;
-  console.log(`training rows: ${allRows.length} eligible games, ${positives} breakouts`);
-
-  const model = fitGBM(allRows);
-  console.log(`fitted ${model.trees.length} trees (depth ${DEPTH}, lr ${LR}, minLeaf ${MIN_LEAF}, lambda ${LAMBDA})`);
-
-  // Per-case scored lists, shared by every list-length variant below.
-  const perCase = cases.map((c) => {
-    const scored = c.rows
-      .map((r) => ({ id: r.id, p: predictProbability(model, r.x) }))
-      .sort((a, b) => (b.p - a.p) || (a.id < b.id ? -1 : 1));
-    return { id: c.id, drift: caseDrift(c.snap.games), scored, breakouts: c.breakouts };
-  });
-  for (const c of perCase) {
-    const sumP = c.scored.reduce((a, s) => a + s.p, 0);
-    console.log(`${c.id}: drift ${c.drift.toFixed(4)}  sumP ${sumP.toFixed(2)}  breakouts ${c.breakouts.size}`);
-  }
-
-  for (const scaleK of [0, 5, 10, 15, 20, 25]) {
-    let points = 0;
-    const line = [];
-    for (const c of perCase) {
-      const picks = rankWith(c.scored, c.drift, scaleK, -0.009);
-      const s = caseScore(picks, c.breakouts);
-      if (s >= 0.4) points += 8;
-      line.push(`${c.id}:${s.toFixed(2)}`);
-    }
-    console.log(`scale ${scaleK}: practice points ${points}/96  ` + line.join(" "));
-  }
-
-  // Serialize with rounded numbers to keep model.json compact.
-  const out = {
-    init: round6(model.init),
-    lr: model.lr,
-    trees: model.trees.map((t) => ({
-      feat: t.feat,
-      thr: t.thr.map(round6),
-      val: t.val.map(round6),
-    })),
-  };
-  const file = path.join(__dirname, "model.json");
-  fs.writeFileSync(file, JSON.stringify(out) + "\n");
-  console.log(`wrote ${file} (${fs.statSync(file).size} bytes)`);
-}
-
-main();
+console.log(`mean practice score=${(totalScore / perCase.length).toFixed(4)}`);
